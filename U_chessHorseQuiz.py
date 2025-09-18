@@ -1,23 +1,14 @@
-"""
-This is a puzzle where i can use my coding skills to solve it
-In a chess board there is an horse at positions a1 which means bottomleft corner
-That horse must travel around all cells exactly ONE time
-
-My mission is:
-Make that with a .db (data base) file
-and bactracking
-Restore solutions in another file
-Visualize the solution
-"""
-
 # Libraries
 from typing import (
     List,
     Iterable,
 )
 import sqlite3
-import asyncio
 import pygame as pg
+import threading
+import time
+import os
+import json
 
 pg.init()
 
@@ -31,13 +22,10 @@ def tuple_to_key(value: tuple) -> str:
     return ",".join(str(x) for x in value)
 
 
-# TODO: Make the visualization async
-
-
 # Database
 class db:
     def __init__(self):
-        self.conn = sqlite3.connect("chess.db")
+        self.conn = sqlite3.connect("chess.db", check_same_thread=False)
         self.c = self.conn.cursor()
         self.c.execute(
             """CREATE TABLE IF NOT EXISTS chess_board (
@@ -135,21 +123,25 @@ class Horse:
             (-2, 1),
             (-1, 2),
         ]
+        moves = []
+        for dx, dy in move_directions:
+            nx, ny = x + dx, y + dy
+            if 1 <= nx <= 8 and 1 <= ny <= 8 and (nx, ny) not in moveList:
+                # get future count on RAM
+                future_count = sum(
+                    1
+                    for ddx, ddy in move_directions
+                    if 1 <= nx + ddx <= 8
+                    and 1 <= ny + ddy <= 8
+                    and (nx + ddx, ny + ddy) not in moveList
+                )
+                moves.append(((nx, ny), future_count))
+        # Warnsdorff: Sort moves by future count
+        moves.sort(key=lambda m: m[1])
+        for move, _ in moves:
+            yield move
 
-        for direction in move_directions:
-            new_x = x + direction[0]
-            new_y = y + direction[1]
-            if (
-                new_x < 1
-                or new_x > 8
-                or new_y < 1
-                or new_y > 8
-                or (new_x, new_y) in moveList
-            ):
-                continue
-            yield new_x, new_y
-
-    def decide(self, dict: dict):
+    def decide(self, dict: dict) -> int | None:
         for key, value in dict.items():
             if value == 0:
                 return key
@@ -158,9 +150,20 @@ class Horse:
 
 class Visualizer:
     def __init__(self):
-        self.screen = pg.display.set_mode((800, 800))
+        self.screen = None
         self.square_size = 800 // 8
+        self.clock = None
+        self.running = False
+        self.current_position = (1, 1)
+        self.current_move_list = [(1, 1)]
+        self.update_flag = False
+
+    def init_pygame(self):
+        """Initialize pygame components in the visualization thread"""
+        self.screen = pg.display.set_mode((800, 800))
+        pg.display.set_caption("Knight's Tour")
         self.clock = pg.time.Clock()
+        self.running = True
 
     def draw_grid(self, moveList: List[tuple[int, int]]):
         # Draw an 8x8 chessboard grid
@@ -171,46 +174,104 @@ class Visualizer:
                 color = colors[(row + col) % 2]
                 rect = pg.Rect(
                     col * self.square_size,
-                    row * self.square_size,
+                    (7 - row) * self.square_size,  # Flip Y-axis to match chess board
                     self.square_size,
                     self.square_size,
                 )
-                pg.draw.rect(self.screen, color, rect)
+                pg.draw.rect(self.screen, color, rect)  # type: ignore
 
-        for move in moveList:
+        # Draw visited squares
+        for i, move in enumerate(moveList[:-1]):  # All except current position
             x, y = move
             rect = pg.Rect(
                 (x - 1) * self.square_size,
-                (y - 1) * self.square_size,
+                (8 - y) * self.square_size,  # Flip Y-axis
                 self.square_size,
                 self.square_size,
             )
-            pg.draw.rect(self.screen, (0, 0, 0), rect)
-        pg.display.flip()
+            pg.draw.rect(self.screen, (100, 100, 100), rect)  # type: ignore
 
-    async def draw_horse(
-        self, position: tuple[int, int], moveList: List[tuple[int, int]]
-    ):
+            # Draw move number
+            font = pg.font.Font(None, 36)
+            text = font.render(str(i + 1), True, (255, 255, 255))
+            text_rect = text.get_rect(center=rect.center)
+            self.screen.blit(text, text_rect)  # type: ignore
+
+    def draw_horse(self, position: tuple[int, int], moveList: List[tuple[int, int]]):
         self.draw_grid(moveList)
         x, y = position
         rect = pg.Rect(
             (x - 1) * self.square_size,
-            (y - 1) * self.square_size,
+            (8 - y) * self.square_size,  # Flip Y-axis
             self.square_size,
             self.square_size,
         )
-        pg.draw.rect(self.screen, (255, 0, 0), rect)
+        pg.draw.rect(self.screen, (255, 0, 0), rect)  # type: ignore
+
+        # Draw current move number
+        font = pg.font.Font(None, 36)
+        text = font.render(str(len(moveList)), True, (255, 255, 255))
+        text_rect = text.get_rect(center=rect.center)
+        self.screen.blit(text, text_rect)  # type: ignore
+
         pg.display.flip()
 
-    async def run(
-        self, position: tuple[int, int], moveList: List[tuple[int, int]] = []
+    def update_position(
+        self, position: tuple[int, int], moveList: List[tuple[int, int]]
     ):
-        for event in pg.event.get():
-            if event.type == pg.QUIT:
-                pg.quit()
-                return
-        await self.draw_horse(position, moveList)
-        self.clock.tick(1)
+        """Thread-safe method to update position"""
+        self.current_position = position
+        self.current_move_list = moveList.copy()
+        self.update_flag = True
+
+    def run_visualization(self):
+        """Run in separate thread"""
+        self.init_pygame()
+
+        while self.running:
+            # Handle pygame events
+            for event in pg.event.get():
+                if event.type == pg.QUIT:
+                    self.running = False
+                    return
+
+            # Update display if needed
+            if self.update_flag:
+                self.draw_horse(self.current_position, self.current_move_list)
+                self.update_flag = False
+                time.sleep(0.05)  # Delay only in visualization thread
+            else:
+                # Always draw something to keep window responsive
+                self.draw_horse(self.current_position, self.current_move_list)
+
+            self.clock.tick(  # type: ignore
+                20
+            )  # Reduced to 20 FPS to slow down visualization
+
+    def start_async(self):
+        """Start visualization in a separate thread"""
+        self.viz_thread = threading.Thread(target=self.run_visualization, daemon=True)
+        self.viz_thread.start()
+
+    def stop(self):
+        """Stop visualization"""
+        self.running = False
+
+
+class SolutionRestorer:
+    def __init__(self):
+        if not os.path.exists("solutions.json"):
+            self.solutions = []
+            with open("solutions.json", "w") as f:
+                json.dump([], f)
+        else:
+            with open("solutions.json", "r") as f:
+                self.solutions = json.load(f)
+
+    def restore_solution(self, moveList: List[tuple[int, int]]):
+        self.solutions.append(moveList)
+        with open("solutions.json", "w") as f:
+            json.dump(self.solutions, f)
 
 
 # Puzzle itself
@@ -224,15 +285,26 @@ class Puzzle:
         self.db = db()
         self.horse = Horse()
         self.visualizer = Visualizer()
+        self.solution_restorer = SolutionRestorer()
+
+        # Start async visualization
+        self.visualizer.start_async()
+        time.sleep(1.0)  # Give time for pygame to initialize
 
     def test_(self):
+        # Initial visualization update
+        self.visualizer.update_position(self.moveList[-1], self.moveList)
+
         while True:
-            print("we have gotten this count of moves:", len(self.moveList))
+            # print("we have gotten this count of moves:", len(self.moveList))
             # success condition
             if len(self.moveList) == 64:
                 print("Solution found!")
                 print(self.moveList)
-                return
+                self.solution_restorer.restore_solution(self.moveList)
+                # Keep visualization running for a bit to see the final result
+                time.sleep(0.5)
+                self.get_back()
 
             children_dict = self.db.fetch_children_ids(self.id_list[-1])
 
@@ -244,25 +316,31 @@ class Puzzle:
                         return
                 continue
 
-            decision = self.horse.decide(children_dict)
-            # print("decided to go -> ", decision)
-            if decision is None:  # instead of "if not decision"
+            decision: int | None = self.horse.decide(children_dict)
+            if decision is None:
                 if not self.get_back():
                     print("No more moves. Search exhausted.")
                     return
                 continue
+            print(f"decided to go -> {self.db.get_position(decision)}")
 
             self.id_list.append(decision)
             self.moveList.append(self.db.get_position(decision))
-            asyncio.run(self.visualizer.run(self.moveList[-1], self.moveList))
+
+            # Update visualization (non-blocking)
+            self.visualizer.update_position(self.moveList[-1], self.moveList)
 
     def get_back(self):
-        # print("getting back")
         if len(self.id_list) <= 1:  # root reached
             return False
         last_id = self.id_list.pop()
         self.moveList.pop()
         self.db.mark_dead_end(last_id)
+
+        # Update visualization for backtrack (no delay for faster backtracking)
+        if self.moveList:
+            self.visualizer.update_position(self.moveList[-1], self.moveList)
+
         return True
 
     def investigate(self):
@@ -272,7 +350,10 @@ class Puzzle:
         )
 
     def run(self):
-        self.test_()
+        try:
+            self.test_()
+        finally:
+            self.visualizer.stop()
 
 
 if __name__ == "__main__":
